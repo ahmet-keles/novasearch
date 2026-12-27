@@ -2,14 +2,25 @@
 
 Point NOVA_DATABASE_URL / NOVA_REDIS_URL at running services (locally:
 `docker compose up -d --wait`, then the defaults in .env.example match).
-Migrations run once per session; tables are truncated before every test.
+The tests never use those databases themselves: tests/conftest.py swaps in
+dedicated ones on the same servers (see tests/isolation.py). The test
+database is created and migrated once per session, cleared before every
+test, and dropped at the end.
 """
+
+from collections.abc import Iterator
 
 import pytest
 import redis
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from isolation import (
+    clear_index,
+    clear_redis,
+    create_database,
+    drop_database,
+    require_test_database,
+)
 
 from alembic import command
 from app.config import get_settings
@@ -19,28 +30,33 @@ from app.metrics import metrics
 
 
 @pytest.fixture(scope="session")
-def migrated_database() -> None:
-    command.upgrade(Config("alembic.ini"), "head")
+def migrated_database() -> Iterator[None]:
+    url = get_settings().database_url
+    create_database(url)
+    try:
+        with get_engine().connect() as connection:
+            require_test_database(connection)
+        command.upgrade(Config("alembic.ini"), "head")
+        yield
+    finally:
+        get_engine().dispose()
+        drop_database(url)
 
 
 @pytest.fixture(scope="session")
-def redis_client() -> redis.Redis:
-    return redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+def redis_client() -> Iterator[redis.Redis]:
+    client = redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+    clear_redis(client)
+    yield client
+    clear_redis(client)
+    client.close()
 
 
 @pytest.fixture
 def client(migrated_database: None, redis_client: redis.Redis) -> TestClient:
     metrics.reset()
     with get_engine().begin() as connection:
-        connection.execute(text("TRUNCATE documents CASCADE"))
-        # Cleared index -> unclaimed embedding space, same invariant the
-        # migrations keep: each test adopts its provider's space afresh.
-        connection.execute(
-            text(
-                "UPDATE embedding_space"
-                " SET provider = NULL, model_name = NULL, dimension = NULL"
-            )
-        )
-    redis_client.flushdb()
+        clear_index(connection)
+    clear_redis(redis_client)
 
     return TestClient(app)
