@@ -52,7 +52,10 @@ rather than pretending they are searchable.
 - `keyword` — PostgreSQL full-text search (`websearch_to_tsquery`, ranked
   by `ts_rank_cd`, GIN-indexed).
 - `semantic` — pgvector cosine nearest-neighbour over chunk embeddings
-  (HNSW-indexed).
+  (HNSW-indexed). In the [SciFact benchmark](#search-quality) the query plan
+  used the index, but no automated test checks that. pgvector's default
+  `hnsw.ef_search` of 40 is not raised, so a search through the index returns
+  at most 40 chunks even when 50 are requested.
 - `hybrid` (default) — both retrievers each contribute a candidate pool,
   merged with **Reciprocal Rank Fusion**: a chunk's score is
   `Σ 1 / (60 + rank)` across the rankings that contain it. RRF operates on
@@ -71,9 +74,10 @@ implementations, selected by `NOVA_EMBEDDING_PROVIDER`:
   (`sentence-transformers/all-MiniLM-L6-v2`, 384-dim by default) served on
   CPU via ONNX (`fastembed`), installed with the optional `[model]` extra
   and downloaded once on first use. This is what makes paraphrases match
-  without shared vocabulary; the evaluation fixtures in
-  `tests/fixtures/semantic_eval.json` measure exactly that, and also pin
-  that the hashing baseline *cannot* solve them.
+  without shared vocabulary. A smoke test on 6 documents and 4 questions
+  (`tests/fixtures/semantic_eval.json`) checks that it works at all and that
+  the hashing baseline *cannot* solve them; it is too small to measure
+  quality, which is what the [SciFact benchmark](#search-quality) is for.
 
 Both embed in batches and both must match the pgvector schema: the
 application validates the provider's measured output dimension against the
@@ -91,9 +95,12 @@ the **identity of the active embedding space** (provider type, model
 name, dimension — the single-row `embedding_space` table). An empty index
 starts unclaimed and adopts the configured provider on its first ingest;
 the claim is verified under a row lock in the same transaction as every
-chunk write, so two spaces can never mix — not even across replicas — and
-startup refuses to boot when the stored space differs from the configured
-provider's. Changing the space of a populated index takes a migration
+chunk write, so documents added through the application cannot mix two
+spaces, even across replicas, and startup refuses to boot when the stored
+space differs from the configured provider's. Two gaps remain: PostgreSQL
+itself does not reject vectors written by other means, and searches do not
+repeat the check, so a server started on an empty index keeps answering
+after another server claims that index with a different model. Changing the space of a populated index takes a migration
 that clears the chunks and resets the claim (re-ingestion follows); there
 is deliberately no online re-indexing yet.
 
@@ -116,14 +123,16 @@ Implemented and tested: document ingestion, deterministic chunking,
 embedding storage in pgvector, model-backed semantic embeddings
 (all-MiniLM-L6-v2 via ONNX) with configurable provider selection, startup
 dimension validation, and a persisted embedding-space identity guard
-(mixing embeddings from two providers is structurally impossible),
+(ingestion refuses to mix embeddings from two providers),
 keyword / semantic / hybrid search,
-paraphrase-retrieval evaluation fixtures, Redis response caching with
+a paraphrase smoke test and a SciFact relevance benchmark, Redis response caching with
 write invalidation, health checks, process-local `/stats` metrics for rolling
 request-latency p95, search-cache hit rate, and embedding call/time totals,
 optional hybrid cross-encoder reranking, Alembic migrations, CI (one job on
-the hashing baseline, one running the full suite on model embeddings and
-reranking).
+the hashing baseline, one running the full suite on model embeddings). The
+real reranker is tested in CI on semantic results only; hybrid search with
+reranking is covered by tests with a stand-in model and by the benchmark,
+which CI does not run.
 
 Not implemented (see roadmap — the API will not pretend otherwise): answer
 generation / RAG, embedding versioning / online re-indexing, authentication,
@@ -222,8 +231,9 @@ retrieval quality; they skip unless the `[model]` extra is installed and
 the model is available (CI's *model embeddings* job makes them mandatory
 and additionally runs the entire integration suite with
 `NOVA_EMBEDDING_PROVIDER=model`).
-The cross-encoder evaluation compares top-1 and recall@3 before and after
-reranking on the same paraphrase fixtures. It skips unless the `[rerank]`
+The cross-encoder check reranks semantic results for the 4 paraphrase
+questions. It requires that recall@3 does not drop and that top-1 stays at
+50% or more, so it can pass even when reranking lowers top-1. It skips unless the `[rerank]`
 extra and model are available; CI makes this evaluation mandatory in the
 model job.
 
@@ -241,16 +251,65 @@ Integration tests run against real PostgreSQL and Redis: they apply the
 Alembic migrations, ingest documents over the HTTP API, and assert
 persisted rows, generated tsvectors, embedding dimensions, ranking
 behavior per mode, and cache invalidation. CI (GitHub Actions) runs lint
-plus the full suite against pgvector and Redis service containers on every
-push and pull request.
+plus the full suite against pgvector and Redis service containers on pushes
+to `main` and on pull requests targeting it.
+
+## Search quality
+
+Measured on [SciFact](https://huggingface.co/datasets/BeIR/scifact) from the
+[BEIR benchmark](https://github.com/beir-cellar/beir) (CC BY-SA 4.0): 5,183
+scientific abstracts and 300 test questions, with default settings and the
+MiniLM embedding model. Nothing was tuned for it. Higher is better; 1.0 is
+perfect.
+
+| Mode | nDCG@10, run 1 | nDCG@10, run 2 | Recall@50, run 1 / 2 | Questions with no result |
+|---|---|---|---|---|
+| keyword | 0.057 | 0.057 | 0.058 / 0.058 | **281 of 300** |
+| semantic | 0.642 | 0.646 | 0.868 / 0.875 | 0 |
+| hybrid (default) | 0.650 | 0.656 | 0.868 / 0.875 | 0 |
+| hybrid + rerank | 0.693 | 0.696 | 0.868 / 0.875 | 0 |
+
+| Published reference | nDCG@10 |
+|---|---|
+| BM25 keyword search, [title and text as one field](https://github.com/castorini/anserini/blob/master/docs/reproduce/from-document-collection/beir-v1.0.0-scifact.flat.md) | 0.679 |
+| BM25 keyword search, [title and text as two fields](https://github.com/castorini/anserini/blob/master/docs/reproduce/from-document-collection/beir-v1.0.0-scifact.multifield.md) | 0.665 |
+| The same embedding model, [exact search](https://github.com/embeddings-benchmark/results/tree/main/results/sentence-transformers__all-MiniLM-L6-v2) | 0.645 |
+
+What this shows:
+
+- **Keyword search does not work for full questions.** It requires every
+  meaningful word to appear in one chunk, so 94% of these questions find
+  nothing. It scores far below published keyword search.
+- **Hybrid is therefore almost only semantic search** and gains 0.01 or less.
+- Titles are not searched, although the BM25 references do search them.
+- The two runs loaded the data from scratch. They differ because pgvector
+  builds its HNSW index with some randomness. Scoring the same index twice
+  gives the same scores, and exact search on run 2's data gives 0.648
+  semantic and 0.658 hybrid. Treat differences of about 0.01 as noise unless
+  the index is the same.
+- Recall@50 looks at the documents behind at most 50 chunks, the API's limit.
+
+To repeat it (the first use downloads 2.8 MB of data to
+`~/.cache/novasearch/scifact`, plus the two models if they are missing):
+
+```bash
+pip install -e ".[dev,model,rerank]"
+python -m benchmarks.scifact                 # about 30 minutes on a busy M2 laptop
+python -m benchmarks.scifact --reuse-index   # score the same index again
+```
+
+It builds a separate `bench_<your database>` database, replacing the one from
+an earlier run, and writes [its report](benchmarks/results/scifact.md)
+(run 1 is stored there).
 
 ## Roadmap
 
 1. **Embedding lifecycle** — embedding versioning and online re-indexing,
    so the embedding space can change without a destructive migration;
    hosted embedding APIs as further providers.
-2. **Retrieval quality** — configurable fusion weights and a broader
-   relevance evaluation corpus.
+2. **Retrieval quality** — fix keyword search for full questions, search titles,
+   raise the semantic candidate depth, configurable fusion weights, and a
+   second relevance dataset.
 3. **Document lifecycle** — update and delete with index and cache
    consistency, batch ingestion, pagination.
 4. **RAG layer** — grounded answer generation over retrieved chunks
