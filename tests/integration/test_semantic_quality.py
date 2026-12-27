@@ -16,7 +16,7 @@ import os
 import pathlib
 
 import pytest
-from sqlalchemy import text
+from isolation import clear_index
 
 from app.config import get_settings
 from app.db import get_sessionmaker
@@ -76,16 +76,10 @@ def evaluate(
 ) -> tuple[float, float]:
     """Ingest fixtures and return semantic or reranked (top1, recall@3)."""
     with get_sessionmaker()() as session:
-        session.execute(text("TRUNCATE documents CASCADE"))
-        # Unclaim the embedding space (cleared-index invariant), so each
+        # Also unclaims the embedding space (cleared-index invariant), so each
         # evaluation run adopts its own provider — the hashing-contrast
         # test must work even when the suite runs under the model config.
-        session.execute(
-            text(
-                "UPDATE embedding_space"
-                " SET provider = NULL, model_name = NULL, dimension = NULL"
-            )
-        )
+        clear_index(session.connection())
         for document in FIXTURES["corpus"]:
             ingest_document(
                 session,

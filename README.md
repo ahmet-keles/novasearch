@@ -227,6 +227,16 @@ reranking on the same paraphrase fixtures. It skips unless the `[rerank]`
 extra and model are available; CI makes this evaluation mandatory in the
 model job.
 
+Tests never use the databases you configure. Like
+[Django's test runner](https://docs.djangoproject.com/en/stable/topics/testing/overview/#the-test-database),
+the suite takes the configured PostgreSQL name, prefixes it with `test_`,
+creates that database on the same server, and drops it afterwards, so the
+database user needs permission to create databases and the name
+`test_<your database>` is reserved for tests. In Redis it uses database 15,
+and refuses to start if `NOVA_REDIS_URL` points there. Before deleting
+anything, the tests check which database the live connection is really using
+and stop if it is not their own.
+
 Integration tests run against real PostgreSQL and Redis: they apply the
 Alembic migrations, ingest documents over the HTTP API, and assert
 persisted rows, generated tsvectors, embedding dimensions, ranking
