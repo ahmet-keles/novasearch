@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from benchmarks import dataset as scifact
 from benchmarks.dataset import DatasetFile, load_dataset, verified_path
 
 
@@ -59,3 +60,18 @@ def test_a_file_already_on_disk_is_not_fetched_again(tmp_path: Path) -> None:
     file = DatasetFile("a.txt", "file:///does/not/exist", good)
 
     assert verified_path(file, tmp_path) == tmp_path / "a.txt"
+
+
+def test_training_questions_load_without_the_test_ones(tmp_path: Path) -> None:
+    write_dataset(tmp_path, "1\t10\t1\n")
+    (tmp_path / "train.tsv").write_text("query-id\tcorpus-id\tscore\n2\t10\t1\n")
+
+    assert load_dataset(tmp_path, split="train").questions == {"2": "Unused"}
+    assert load_dataset(tmp_path).questions == {"1": "Do cells divide?"}
+
+
+@pytest.mark.parametrize("split", ["train", "test"])
+def test_each_split_needs_only_its_own_judgements(split: str) -> None:
+    names = {file.name for file in scifact.files_for(split)}
+
+    assert names == {"corpus.jsonl.gz", "queries.jsonl.gz", f"{split}.tsv"}
