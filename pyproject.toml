@@ -46,6 +46,7 @@ ignore = ["B008"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
     "integration: requires PostgreSQL and Redis (start them with `docker compose up -d`)",
     "model: requires the model embedding provider (`pip install -e \".[model]\"` and a one-time model download)",
