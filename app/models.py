@@ -91,7 +91,9 @@ class Chunk(Base):
     """One retrieval unit of a document.
 
     tsv is a stored generated column, so the keyword index can never drift
-    from the content; embedding is written by the application at ingest time.
+    from this row's title and content; title is a copy of the document's,
+    because a generated column can only read its own row. embedding covers
+    both too and is written by the application at ingest time.
     """
 
     __tablename__ = "chunks"
@@ -105,13 +107,14 @@ class Chunk(Base):
         index=True,
     )
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float]] = mapped_column(
         Vector(get_settings().embedding_dim), nullable=False
     )
     tsv: Mapped[str] = mapped_column(
         TSVECTOR,
-        Computed("to_tsvector('english', content)", persisted=True),
+        Computed("to_tsvector('english', title || ' ' || content)", persisted=True),
     )
 
     document: Mapped[Document] = relationship(back_populates="chunks")

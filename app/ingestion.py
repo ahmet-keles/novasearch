@@ -43,7 +43,8 @@ def ingest_document(
     if not chunks:
         raise ValueError("content contains no indexable tokens")
 
-    embeddings = embed_with_metrics(provider, chunks)
+    # Title, then text, as BEIR encodes documents for embedding models.
+    embeddings = embed_with_metrics(provider, [f"{title} {chunk}" for chunk in chunks])
 
     # Claimed under the row lock, in this same transaction: the chunks
     # below can only ever commit into an index whose stored embedding
@@ -53,7 +54,7 @@ def ingest_document(
 
     document = Document(title=title, content=content, doc_metadata=metadata)
     document.chunks = [
-        Chunk(chunk_index=index, content=chunk, embedding=embedding)
+        Chunk(chunk_index=index, title=title, content=chunk, embedding=embedding)
         for index, (chunk, embedding) in enumerate(zip(chunks, embeddings, strict=True))
     ]
 

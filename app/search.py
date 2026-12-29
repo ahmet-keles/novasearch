@@ -7,13 +7,15 @@ on ranks, not raw scores, so cosine similarities and ts_rank values never
 need to be calibrated against each other.
 """
 
+import re
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TypeVar
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Integer, Text, cast, func, select
+from sqlalchemy.dialects.postgresql import ARRAY, TSQUERY
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -40,6 +42,13 @@ class SearchHit:
 
 
 K = TypeVar("K", bound=Hashable)
+
+# pgvector's default and maximum for hnsw.ef_search.
+EF_SEARCH_DEFAULT = 40
+EF_SEARCH_MAX = 1000
+
+# A "phrase" or a word, either of them excluded by a leading dash.
+_QUERY_PART = re.compile(r'(?P<exclude>-?)(?:"(?P<phrase>[^"]*)(?:"|$)|(?P<word>[^\s"]+))')
 
 
 def reciprocal_rank_fusion(
@@ -78,6 +87,14 @@ def semantic_search(
     if not any(query_embedding):
         return []
 
+    # An HNSW scan returns at most hnsw.ef_search rows. Raise it to the limit for
+    # this transaction only, and never below what the server is configured with.
+    configured = func.nullif(func.current_setting("hnsw.ef_search", True), "")
+    wanted = func.greatest(
+        func.coalesce(cast(configured, Integer), EF_SEARCH_DEFAULT), min(limit, EF_SEARCH_MAX)
+    )
+    session.execute(select(func.set_config("hnsw.ef_search", cast(wanted, Text), True)))
+
     distance = Chunk.embedding.cosine_distance(query_embedding).label("distance")
 
     rows = session.execute(
@@ -92,16 +109,72 @@ def semantic_search(
     ]
 
 
+def keyword_queries(session: Session, query: str) -> tuple[str, str]:
+    """The tsquery a chunk must match, and the one that ranks it.
+
+    websearch_to_tsquery requires every word, so a full question matches almost
+    nothing. As in Elasticsearch's match query, any one word is enough here and
+    ranking favours chunks that contain more of them. The rest of the
+    websearch_to_tsquery syntax keeps its meaning: "quoted phrases" are
+    required, -word and -"phrase" are excluded, and "or" separates alternatives.
+    Both are empty when the query holds stop words only.
+    """
+    parts = list(_QUERY_PART.finditer(query))
+    texts = [part["phrase"] or part["word"] or "" for part in parts]
+    source = func.unnest(cast(texts, ARRAY(Text))).table_valued(
+        "text", with_ordinality="n"
+    ).render_derived()
+    parsed = session.execute(
+        select(
+            cast(func.plainto_tsquery("english", source.c.text), Text),
+            cast(func.phraseto_tsquery("english", source.c.text), Text),
+        ).order_by(source.c.n)
+    ).all()
+
+    matching: list[str] = []
+    ranking: list[str] = []
+    words: list[str] = []
+    phrases: list[str] = []
+    excluded: list[str] = []
+
+    def finish_alternative() -> None:
+        required = [" & ".join(phrases) or " | ".join(words), *excluded]
+        if clause := " & ".join(f"({each})" for each in required if each):
+            matching.append(f"({clause})")
+        ranking.extend(phrases + words)
+        for collected in (words, phrases, excluded):
+            collected.clear()
+
+    for part, (word, phrase) in zip(parts, parsed, strict=True):
+        if part[0].lower() == "or":
+            finish_alternative()
+        elif not phrase:
+            continue
+        elif part["exclude"]:
+            excluded.append(f"!({phrase})")
+        elif part["word"] is None:
+            phrases.append(f"({phrase})")
+        else:
+            # Lexemes contain no spaces, so " & " is always the operator.
+            words.append(word.replace(" & ", " | "))
+    finish_alternative()
+
+    return " | ".join(matching), " | ".join(ranking)
+
+
 def keyword_search(session: Session, query: str, limit: int) -> list[SearchHit]:
-    """Full-text matches ranked by ts_rank_cd over the generated tsvector."""
-    tsquery = func.websearch_to_tsquery("english", query)
-    rank = func.ts_rank_cd(Chunk.tsv, tsquery).label("rank")
+    """Full-text matches in title or content, ranked by ts_rank."""
+    matching, ranking = keyword_queries(session, query)
+    if not matching:
+        return []
+
+    rank = func.ts_rank(Chunk.tsv, cast(ranking, TSQUERY)).label("rank")
 
     rows = session.execute(
         select(Chunk, Document.title, rank)
         .join(Document, Chunk.document_id == Document.id)
-        .where(Chunk.tsv.op("@@")(tsquery))
-        .order_by(rank.desc())
+        .where(Chunk.tsv.op("@@")(cast(matching, TSQUERY)))
+        .order_by(rank.desc(), Chunk.id)
         .limit(limit)
     ).all()
 

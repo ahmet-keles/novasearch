@@ -2,11 +2,13 @@
 
 Loads the dataset into bench_<configured database> on the configured
 PostgreSQL server, replacing what an earlier run left there, and calls the
-same search functions as the API with its largest limit. No setting is tuned
-for the dataset.
+same search functions as the API with its largest limit.
 
 pgvector builds its HNSW index with some randomness, so scores differ slightly
 between freshly built indexes. --reuse-index scores the same index again.
+
+Choose settings with --split train only. Its questions do not overlap with the
+test questions, which are kept for the final score.
 """
 
 import argparse
@@ -33,9 +35,10 @@ from app.search import hybrid_search, keyword_search, semantic_search
 from benchmarks.dataset import (
     CORPUS_VERSION,
     DEFAULT_FOLDER,
-    FILES,
     JUDGEMENTS_VERSION,
+    SPLITS,
     SourceDocument,
+    files_for,
     load_dataset,
     verified_path,
 )
@@ -149,7 +152,8 @@ def render_report(reports: Mapping[str, Report], facts: Mapping[str, str]) -> st
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", type=Path, default=DEFAULT_FOLDER)
-    parser.add_argument("--output", type=Path, default=Path("benchmarks/results/scifact.md"))
+    parser.add_argument("--split", choices=SPLITS, default="test")
+    parser.add_argument("--output", type=Path, help="report file (default: one per split)")
     parser.add_argument(
         "--reuse-index",
         action="store_true",
@@ -157,9 +161,12 @@ def main() -> None:
     )
     options = parser.parse_args()
 
-    for file in FILES:
+    names = {"test": "scifact.md", "train": "scifact-train.md"}
+    output = options.output or Path("benchmarks/results") / names[options.split]
+
+    for file in files_for(options.split):
         verified_path(file, options.data)
-    dataset = load_dataset(options.data)
+    dataset = load_dataset(options.data, options.split)
 
     url = benchmark_database_url(get_settings().database_url)
     with environment(NOVA_DATABASE_URL=url, NOVA_EMBEDDING_PROVIDER="model"):
@@ -191,7 +198,7 @@ def main() -> None:
 
     facts = {
         "Dataset": f"BeIR/scifact@{CORPUS_VERSION[:8]},"
-        f" BeIR/scifact-qrels@{JUDGEMENTS_VERSION[:8]} (test)",
+        f" BeIR/scifact-qrels@{JUDGEMENTS_VERSION[:8]} ({options.split})",
         "Size": f"{len(dataset.documents)} documents, {chunks} chunks,"
         f" {len(dataset.questions)} questions",
         "Embedding model": f"{settings.embedding_model}, files {model_version(provider._model)}",
@@ -204,8 +211,8 @@ def main() -> None:
         "Results per search": f"{CHUNK_LIMIT} chunks, combined into documents",
     }
     report = render_report(reports, facts)
-    options.output.parent.mkdir(parents=True, exist_ok=True)
-    options.output.write_text(report, encoding="utf-8")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(report, encoding="utf-8")
     print(report)
 
 

@@ -40,7 +40,13 @@ FILES = (
         f"{HUB}/scifact-qrels/resolve/{JUDGEMENTS_VERSION}/test.tsv",
         "0864bb985e0ca2367ba217977e72004d549054b2b06666ed9d4825ac7c21284c",
     ),
+    DatasetFile(
+        "train.tsv",
+        f"{HUB}/scifact-qrels/resolve/{JUDGEMENTS_VERSION}/train.tsv",
+        "a53f2114831916c096b6c37d9e54da68cef4efdcdbd5ed46533601af972acf1d",
+    ),
 )
+SPLITS = ("test", "train")
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,12 @@ class Dataset:
     documents: list[SourceDocument]
     questions: dict[str, str]
     judgements: dict[str, dict[str, int]]
+
+
+def files_for(split: str) -> list[DatasetFile]:
+    """The documents and questions, plus the judgements of this split only."""
+    unused = {f"{other}.tsv" for other in SPLITS if other != split}
+    return [file for file in FILES if file.name not in unused]
 
 
 def verified_path(file: DatasetFile, folder: Path) -> Path:
@@ -72,7 +84,7 @@ def verified_path(file: DatasetFile, folder: Path) -> Path:
     return path
 
 
-def load_dataset(folder: Path) -> Dataset:
+def load_dataset(folder: Path, split: str = "test") -> Dataset:
     documents = [
         SourceDocument(row["_id"], row["title"], row["text"])
         for row in _json_lines(folder / "corpus.jsonl.gz")
@@ -80,7 +92,7 @@ def load_dataset(folder: Path) -> Dataset:
     questions = {row["_id"]: row["text"] for row in _json_lines(folder / "queries.jsonl.gz")}
 
     judgements: dict[str, dict[str, int]] = {}
-    with open(folder / "test.tsv", encoding="utf-8", newline="") as file:
+    with open(folder / f"{split}.tsv", encoding="utf-8", newline="") as file:
         for row in csv.DictReader(file, delimiter="\t"):
             judged = judgements.setdefault(row["query-id"], {})
             judged[row["corpus-id"]] = int(row["score"])

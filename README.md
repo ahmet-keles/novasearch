@@ -36,10 +36,10 @@ in sync.
 
 **Ingestion** (`POST /documents`): the document is split by deterministic
 word-window chunking (fixed window and overlap over normalized whitespace —
-identical input always produces identical chunks), each chunk is embedded,
-and document plus chunks are written in a single transaction. A `tsvector`
-is a stored generated column, so the keyword index can never drift from the
-chunk text. Only chunks with indexable tokens (lowercase alphanumerics —
+identical input always produces identical chunks), each chunk is embedded
+together with the document's title, and document plus chunks are written in a single transaction. A `tsvector`
+is a stored generated column over the chunk's text and its copy of the title,
+so the keyword index can never drift from them. Only chunks with indexable tokens (lowercase alphanumerics —
 one shared tokenizer defines this for embedding, ingestion, and query
 validation) are stored: a punctuation-only window would embed to a zero
 vector that cosine distance cannot rank, so it is dropped, and a document
@@ -49,13 +49,16 @@ rather than pretending they are searchable.
 
 **Search** (`GET /search`) has three modes:
 
-- `keyword` — PostgreSQL full-text search (`websearch_to_tsquery`, ranked
-  by `ts_rank_cd`, GIN-indexed).
+- `keyword` — PostgreSQL full-text search over title and text (ranked by
+  `ts_rank`, GIN-indexed). Any word of the query can match, as in
+  [Elasticsearch's match query](https://www.elastic.co/guide/en/elasticsearch/reference/8.19/query-dsl-match-query.html),
+  and chunks containing more of the words tend to rank higher. A
+  `"quoted phrase"` is required, `-word` is excluded, and `or` separates
+  alternatives.
 - `semantic` — pgvector cosine nearest-neighbour over chunk embeddings
   (HNSW-indexed). In the [SciFact benchmark](#search-quality) the query plan
-  used the index, but no automated test checks that. pgvector's default
-  `hnsw.ef_search` of 40 is not raised, so a search through the index returns
-  at most 40 chunks even when 50 are requested.
+  used the index. An HNSW scan returns at most `hnsw.ef_search` chunks (40 by
+  default), so each search raises that to the number it needs.
 - `hybrid` (default) — both retrievers each contribute a candidate pool,
   merged with **Reciprocal Rank Fusion**: a chunk's score is
   `Σ 1 / (60 + rank)` across the rankings that contain it. RRF operates on
@@ -86,6 +89,11 @@ mismatch. Embeddings are provider-specific — one deployment has one
 embedding space, and switching it requires a migration plus re-ingestion
 (migration `0003`, which moved the schema to 384 dimensions, is exactly
 that).
+
+Migration `0005` made titles searchable. It copies titles to stored chunks, so
+keyword search finds old documents by title straight away, and leaves their
+embeddings alone. Semantic search uses the title only for documents ingested
+after that migration.
 
 Dimensions alone don't make vectors comparable: both providers produce
 384-dim vectors, yet a hashing vector and a MiniLM vector belong to
@@ -259,15 +267,19 @@ to `main` and on pull requests targeting it.
 Measured on [SciFact](https://huggingface.co/datasets/BeIR/scifact) from the
 [BEIR benchmark](https://github.com/beir-cellar/beir) (CC BY-SA 4.0): 5,183
 scientific abstracts and 300 test questions, with default settings and the
-MiniLM embedding model. Nothing was tuned for it. Higher is better; 1.0 is
-perfect.
+MiniLM embedding model. Higher is better; 1.0 is perfect. Settings were chosen
+on SciFact's 809 separate training questions, and the test questions were
+scored once afterwards.
 
-| Mode | nDCG@10, run 1 | nDCG@10, run 2 | Recall@50, run 1 / 2 | Questions with no result |
-|---|---|---|---|---|
-| keyword | 0.057 | 0.057 | 0.058 / 0.058 | **281 of 300** |
-| semantic | 0.642 | 0.646 | 0.868 / 0.875 | 0 |
-| hybrid (default) | 0.650 | 0.656 | 0.868 / 0.875 | 0 |
-| hybrid + rerank | 0.693 | 0.696 | 0.868 / 0.875 | 0 |
+| Mode | nDCG@10 before | nDCG@10 now | Recall@50 before | Recall@50 now | No result, before → now |
+|---|---|---|---|---|---|
+| keyword | 0.057 / 0.057 | **0.588** | 0.058 / 0.058 | 0.814 | 281 → 0 of 300 |
+| semantic | 0.642 / 0.646 | **0.650** | 0.868 / 0.875 | 0.882 | 0 → 0 |
+| hybrid (default) | 0.650 / 0.656 | **0.696** | 0.868 / 0.875 | 0.908 | 0 → 0 |
+| hybrid + rerank | 0.693 / 0.696 | **0.698** | 0.868 / 0.875 | 0.908 | 0 → 0 |
+
+"Before" is two runs of the version that required every word to match, did not
+search titles, and returned at most 40 semantic results.
 
 | Published reference | nDCG@10 |
 |---|---|
@@ -277,39 +289,42 @@ perfect.
 
 What this shows:
 
-- **Keyword search does not work for full questions.** It requires every
-  meaningful word to appear in one chunk, so 94% of these questions find
-  nothing. It scores far below published keyword search.
-- **Hybrid is therefore almost only semantic search** and gains 0.01 or less.
-- Titles are not searched, although the BM25 references do search them.
-- The two runs loaded the data from scratch. They differ because pgvector
-  builds its HNSW index with some randomness. Scoring the same index twice
-  gives the same scores, and exact search on run 2's data gives 0.648
-  semantic and 0.658 hybrid. Treat differences of about 0.01 as noise unless
+- **Hybrid beats both of its parts**, on the test questions and on the training
+  questions (0.688, against 0.604 keyword and 0.658 semantic).
+- **Keyword search now works for full questions, but stays below BM25.** One
+  likely reason: PostgreSQL's ranking ignores how rare a word is, and BM25
+  does not.
+- **Semantic search barely changed.** Its gain is within the noise.
+- **Reranking no longer clearly helps here**: 0.698 with it, 0.696 without.
+- Title words count the same as other words. Heavier title weights ranked worse
+  on the training questions; more candidates or a higher `hnsw.ef_search` made
+  no difference beyond noise there.
+- pgvector builds its HNSW index with some randomness, so freshly built indexes
+  score slightly differently. Treat differences of about 0.01 as noise unless
   the index is the same.
 - Recall@50 looks at the documents behind at most 50 chunks, the API's limit.
+- This is one dataset of scientific claims; other text may behave differently.
 
 To repeat it (the first use downloads 2.8 MB of data to
 `~/.cache/novasearch/scifact`, plus the two models if they are missing):
 
 ```bash
 pip install -e ".[dev,model,rerank]"
-python -m benchmarks.scifact                 # about 30 minutes on a busy M2 laptop
+python -m benchmarks.scifact                 # 15 to 30 minutes on an M2 laptop
 python -m benchmarks.scifact --reuse-index   # score the same index again
+python -m benchmarks.scifact --split train   # training questions; use these to choose settings
 ```
 
 It builds a separate `bench_<your database>` database, replacing the one from
-an earlier run, and writes [its report](benchmarks/results/scifact.md)
-(run 1 is stored there).
+an earlier run, and writes [its report](benchmarks/results/scifact.md).
 
 ## Roadmap
 
 1. **Embedding lifecycle** — embedding versioning and online re-indexing,
    so the embedding space can change without a destructive migration;
    hosted embedding APIs as further providers.
-2. **Retrieval quality** — fix keyword search for full questions, search titles,
-   raise the semantic candidate depth, configurable fusion weights, and a
-   second relevance dataset.
+2. **Retrieval quality** — a second relevance dataset, rarity-aware keyword
+   ranking, and configurable fusion weights.
 3. **Document lifecycle** — update and delete with index and cache
    consistency, batch ingestion, pagination.
 4. **RAG layer** — grounded answer generation over retrieved chunks

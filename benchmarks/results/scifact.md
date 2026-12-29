@@ -4,10 +4,10 @@ Written by `python -m benchmarks.scifact`.
 
 | Mode | nDCG@10 | Recall@50 | Questions with no result |
 |---|---|---|---|
-| keyword | 0.057 | 0.058 | 281 of 300 |
-| semantic | 0.642 | 0.868 | 0 of 300 |
-| hybrid | 0.650 | 0.868 | 0 of 300 |
-| hybrid + rerank | 0.693 | 0.868 | 0 of 300 |
+| keyword | 0.588 | 0.814 | 0 of 300 |
+| semantic | 0.650 | 0.882 | 0 of 300 |
+| hybrid | 0.696 | 0.908 | 0 of 300 |
+| hybrid + rerank | 0.698 | 0.908 | 0 of 300 |
 
 - Dataset: BeIR/scifact@984eed82, BeIR/scifact-qrels@2938d17d (test)
 - Size: 5183 documents, 7727 chunks, 300 questions
